@@ -7,7 +7,7 @@ Work in progress.
 1. generate the dataset (mountain car env by default)
 
 ```
-python3 ./src/data.py # will cache a pkl dataset to ./cache
+python3 -m src.data # will cache a pkl dataset to ./cache
 ```
 
 2. Train your world model

@@ -156,6 +156,26 @@ class LeWorldModel(nn.Module):
         loss = pred_loss + lambd * reg_loss
         return loss
 
+    @torch.no_grad()
+    def recalibrate(self, loader):
+        """Recompute batch norm running stats with dropout off, so eval mode
+        matches the batch statistics the model was trained with."""
+        device = next(self.parameters()).device
+        bns = [m for m in self.modules() if isinstance(m, nn.BatchNorm1d)]
+
+        self.eval()
+        for bn in bns:
+            bn.reset_running_stats()
+            bn.momentum = None  # cumulative average over the whole loader
+            bn.train()
+
+        for batch in loader:
+            self(batch["obs"].to(device), batch["actions"].to(device))
+
+        for bn in bns:
+            bn.momentum = 0.1
+        return self.eval()
+
 
 if __name__ == "__main__":
     model = LeWorldModel(history_size=5, action_dim=10)
