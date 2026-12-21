@@ -1,0 +1,8 @@
+.zed/
+__pycache__
+.venv/
+.ruff_cache
+.zed
+cache
+wandb
+pyrightconfig.json

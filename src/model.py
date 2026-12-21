@@ -1,0 +1,171 @@
+from functools import partial
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision.models.vision_transformer import VisionTransformer
+
+from loss import SIGReg
+
+
+class ActionEmbedder(nn.Module):
+    def __init__(self, action_dim=10, emb_dim=192, smoothed_dim=10, mlp_scale=4):
+        super().__init__()
+        self.patch_embed = nn.Conv1d(action_dim, smoothed_dim, kernel_size=1)
+        self.embed = nn.Sequential(
+            nn.Linear(smoothed_dim, mlp_scale * emb_dim),
+            nn.SiLU(),
+            nn.Linear(mlp_scale * emb_dim, emb_dim),
+        )
+
+    def forward(self, x):
+        x = self.patch_embed(x.float().transpose(1, 2)).transpose(1, 2)
+        return self.embed(x)
+
+
+class CausalAttention(nn.Module):
+    def __init__(self, dim=192, heads=16, dim_head=64, dropout=0.1):
+        super().__init__()
+        inner_dim = heads * dim_head
+        self.heads = heads
+        self.dropout = dropout
+        self.to_qkv = nn.Linear(dim, inner_dim * 3, bias=False)
+        self.to_out = nn.Sequential(nn.Linear(inner_dim, dim), nn.Dropout(dropout))
+
+    def forward(self, x):
+        q, k, v = self.to_qkv(x).chunk(3, dim=-1)
+        shape = (x.size(0), x.size(1), self.heads, -1)
+        q, k, v = [t.reshape(shape).transpose(1, 2) for t in (q, k, v)]
+        out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            dropout_p=self.dropout if self.training else 0.0,
+            is_causal=True,
+        )
+        out = out.transpose(1, 2).reshape(x.size(0), x.size(1), -1)
+        return self.to_out(out)
+
+
+class AdaLNBlock(nn.Module):
+    def __init__(self, dim=192, heads=16, dim_head=64, mlp_dim=2048, dropout=0.1):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.attn = CausalAttention(dim, heads, dim_head, dropout)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, mlp_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_dim, dim),
+            nn.Dropout(dropout),
+        )
+        self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(dim, 6 * dim))
+        nn.init.zeros_(self.adaLN[-1].weight)
+        nn.init.zeros_(self.adaLN[-1].bias)
+
+    def forward(self, x, c):
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN(
+            c
+        ).chunk(6, dim=-1)
+
+        modulate = lambda x, shift, scale: x * (1 + scale) + shift
+        x = x + gate_msa * self.attn(modulate(self.norm1(x), shift_msa, scale_msa))
+        x = x + gate_mlp * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+
+        return x
+
+
+class Predictor(nn.Module):
+    def __init__(
+        self,
+        dim=192,
+        depth=6,
+        heads=16,
+        dim_head=64,
+        mlp_dim=2048,
+        dropout=0.1,
+        history_size=3,
+    ):
+        super().__init__()
+        self.pos_embedding = nn.Parameter(torch.randn(1, history_size, dim))
+        self.dropout = nn.Dropout(0.0)
+        self.blocks = nn.ModuleList(
+            [AdaLNBlock(dim, heads, dim_head, mlp_dim, dropout) for _ in range(depth)]
+        )
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+
+    def forward(self, x, c):
+        x = self.dropout(x + self.pos_embedding[:, : x.size(1)])
+        for block in self.blocks:
+            x = block(x, c)
+        return self.norm(x)
+
+
+def make_projector(dim=192, hidden_dim=2048):
+    return nn.Sequential(
+        nn.Linear(dim, hidden_dim),
+        nn.BatchNorm1d(hidden_dim),
+        nn.GELU(),
+        nn.Linear(hidden_dim, dim),
+    )
+
+
+class LeWorldModel(nn.Module):
+    def __init__(self, action_dim=10, history_size=3):
+        super().__init__()
+        self.encoder = VisionTransformer(
+            image_size=224,
+            patch_size=14,  # 224 / 14 -> 16x16 = 256 patches
+            num_layers=12,
+            num_heads=3,
+            hidden_dim=192,  # 192 % 3 == 0 -> head_dim = 64
+            mlp_dim=768,  # convention: 4 * hidden_dim
+            dropout=0.0,
+            attention_dropout=0.0,
+            norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        )
+        self.encoder.heads = nn.Identity()
+        self.projector = make_projector()
+
+        self.action_encoder = ActionEmbedder(action_dim=action_dim, emb_dim=192)
+        self.predictor = Predictor(history_size=history_size)
+        self.pred_proj = make_projector()
+
+    def encode(self, x):
+        shape = x.shape[:-3]
+        cls = self.encoder(x.reshape(-1, *x.shape[-3:]))
+        return self.projector(cls).reshape(*shape, -1)
+
+    def predict(self, z, actions):
+        pred = self.predictor(z, self.action_encoder(actions))
+        return self.pred_proj(pred.flatten(0, 1)).reshape(*z.shape)
+
+    def forward(self, x, actions):
+        z = self.encode(x)
+        return self.predict(z, actions)
+
+    def loss(self, obs, actions, lambd=0.1):
+        embd = self.encode(obs)
+        embd_next = self.predict(embd, actions)
+
+        pred_loss = F.mse_loss(embd[:, 1:], embd_next[:, :-1])
+
+        reg_loss = torch.mean(SIGReg(embd.transpose(0, 1)))
+
+        loss = pred_loss + lambd * reg_loss
+        return loss
+
+
+if __name__ == "__main__":
+    model = LeWorldModel(history_size=5, action_dim=10)
+    model.eval()
+
+    obs = torch.randn(1, 5, 3, 224, 224)  # 5 frames
+    print(model.encode(obs).shape)
+
+    obs = torch.randn(1, 5, 3, 224, 224)
+    act = torch.randn(1, 5, 10)
+    print(model(obs, act).shape)
+
+    print(model.loss(obs, act))
