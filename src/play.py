@@ -1,7 +1,6 @@
 """Plan through the world model with CEM.
 
-python3 ./src/play.py graph   # steps to the goal along the data (default)
-python3 ./src/play.py probe   # x position from a linear probe (sanity check)
+python3 ./src/play.py graph   # steps to the goal along recorded transitions (default)
 python3 ./src/play.py goal    # latent distance to the goal frame
 """
 
@@ -12,8 +11,8 @@ import numpy as np
 import pygame
 import torch
 
-from cost import GraphDistance, encode_episodes, goal_distance, position_probe
-from data import load_dataset, make_env, resize, to_obs
+from cost import GraphDistance, encode_episodes, goal_distance
+from data import ENVS, load_dataset, make_env, resize, to_obs
 from model import LeWorldModel
 from solver import CEMSolver
 
@@ -31,7 +30,7 @@ model = LeWorldModel(action_dim=action_dim, history_size=3).to(device)
 model.load_state_dict(torch.load("./cache/lewm-mountaincar.pt", map_location=device))
 model.predict = torch.compile(model.predict, mode="reduce-overhead")  # cuda graphs
 
-solver = CEMSolver(model, horizon=20, pop_size=32, n_elites=4, n_iters=4, discrete=True)
+solver = CEMSolver(model)
 history_size = solver.history_size
 
 
@@ -39,11 +38,9 @@ def encode(frames):
     return model.encode(to_obs(np.stack(frames)).unsqueeze(0).to(device))
 
 
-# 2. cost; goal = the car parked on the flag
+# 2. cost
 env.reset(seed=seed)
-goal_position = env.unwrapped.goal_position
-env.unwrapped.state = np.array([goal_position, 0.0])
-goal_frame = env.render()
+goal_frame = ENVS["MountainCar-v0"]["goal"](env)
 goal = encode([resize(goal_frame)])[:, 0]
 
 episodes = load_dataset("./cache/mountaincar-v0.pkl")["episodes"]
@@ -51,10 +48,7 @@ latents = encode_episodes(model, episodes)
 
 COSTS = {
     "goal": lambda: goal_distance(goal),
-    "probe": lambda: position_probe(latents, episodes),
-    "graph": lambda: GraphDistance(
-        latents, [e["states"][:, 0] >= goal_position for e in episodes]
-    ),
+    "graph": lambda: GraphDistance(latents, goal),
 }
 cost_fn = COSTS[sys.argv[1] if len(sys.argv) > 1 else "graph"]()
 
