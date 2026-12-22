@@ -1,5 +1,4 @@
 import torch
-import torch.nn.functional as F
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader
@@ -7,10 +6,10 @@ from tqdm import tqdm
 
 import wandb
 from data import GymnasiumDataset
-from loss import SIGReg
 from model import LeWorldModel
 
 # 0. setup
+batch_size = 32
 device = "cuda" if torch.cuda.is_available() else "cpu"
 seed = 67
 torch.random.manual_seed(seed)
@@ -19,7 +18,7 @@ run = wandb.init(project="leworldmodel")
 
 # 1. data
 dataset = GymnasiumDataset("./cache/mountaincar-v0.pkl")
-loader = DataLoader(dataset, batch_size=32, shuffle=True)
+loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=True)
 
 batch = next(iter(loader))
 print("First dataset batch:")
@@ -28,8 +27,8 @@ print({k: batch[k].shape for k in batch})
 # 2. model
 model = LeWorldModel(action_dim=dataset.action_dim, history_size=3).to(device)
 # model.load_state_dict(torch.load("./cache/lewm-mountaincar.pt"))
-print("Model output shape:")
-print(model(batch["obs"].to(device), batch["actions"].to(device)).shape)
+model.encoder.compile()
+model.predictor.compile()
 
 # 3. training
 epochs = 10
@@ -47,12 +46,7 @@ for epoch in range(epochs):
     for batch in tqdm(loader):
         batch = {k: batch[k].to(device) for k in batch}
 
-        embd = model.encode(batch["obs"])
-        embd_next = model.predict(embd, batch["actions"])
-
-        pred_loss = F.mse_loss(embd[:, 1:], embd_next[:, :-1])
-        reg_loss = torch.mean(SIGReg(embd.transpose(0, 1)))
-        loss = pred_loss + lambd * reg_loss
+        loss, pred_loss, reg_loss = model.loss(batch["obs"], batch["actions"], lambd)
 
         optimizer.zero_grad()
         loss.backward()
@@ -76,5 +70,5 @@ for epoch in range(epochs):
 print("Training done!")
 
 # eval mode batch norm stats must match the batch stats seen during training
-model.recalibrate(DataLoader(dataset, batch_size=32, shuffle=True))
+model.recalibrate(DataLoader(dataset, batch_size=batch_size, shuffle=True))
 torch.save(model.state_dict(), "./cache/lewm-mountaincar.pt")

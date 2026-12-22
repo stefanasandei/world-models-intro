@@ -5,16 +5,14 @@ python3 ./src/play.py goal    # latent distance to the goal frame
 """
 
 import sys
-from collections import deque
 
-import numpy as np
 import pygame
 import torch
 
 from cost import GraphDistance, encode_episodes, goal_distance
 from data import ENVS, load_dataset, make_env, resize, to_obs
 from model import LeWorldModel
-from solver import CEMSolver
+from solver import CEMSolver, play_episode
 
 # 0. setup
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -31,17 +29,11 @@ model.load_state_dict(torch.load("./cache/lewm-mountaincar.pt", map_location=dev
 model.predict = torch.compile(model.predict, mode="reduce-overhead")  # cuda graphs
 
 solver = CEMSolver(model)
-history_size = solver.history_size
-
-
-def encode(frames):
-    return model.encode(to_obs(np.stack(frames)).unsqueeze(0).to(device))
-
 
 # 2. cost
 env.reset(seed=seed)
 goal_frame = ENVS["MountainCar-v0"]["goal"](env)
-goal = encode([resize(goal_frame)])[:, 0]
+goal = model.encode(to_obs(resize(goal_frame)).unsqueeze(0).to(device))
 
 episodes = load_dataset("./cache/mountaincar-v0.pkl")["episodes"]
 latents = encode_episodes(model, episodes)
@@ -68,28 +60,15 @@ def draw(frame):
 
 running = True
 while running:
-    env.reset()
-    frames = deque([resize(env.render())] * history_size, maxlen=history_size)
-    noop = torch.zeros(action_dim, device=device)
-    actions = deque([noop] * (history_size - 1), maxlen=history_size - 1)
-
-    episode_over = False
-    while running and not episode_over:
-        running = not any(e.type == pygame.QUIT for e in pygame.event.get())
-
-        past = torch.stack(list(actions)).unsqueeze(0)
-        action = solver.plan(encode(frames), past, cost_fn)[0]
-
-        _, _, terminated, truncated, _ = env.step(int(action.argmax()))
-        frame = env.render()
-        frames.append(resize(frame))
-        actions.append(action)
-        episode_over = terminated or truncated
-
+    solved = False
+    for frame, solved in play_episode(env, solver, cost_fn):
         draw(frame)
         clock.tick(30)
+        running = not any(e.type == pygame.QUIT for e in pygame.event.get())
+        if not running:
+            break
 
-    print(f"episode over: reached goal={terminated}")
+    print(f"episode over: reached goal={solved}")
 
 env.close()
 pygame.quit()

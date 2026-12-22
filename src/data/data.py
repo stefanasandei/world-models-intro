@@ -85,10 +85,11 @@ def load_dataset(path):
 
 
 class GymnasiumDataset(Dataset):
-    """Sliding windows of `history_size` frames for LeWorldModel training.
+    """Sliding windows of `history_size` actions and the `history_size + 1` frames
+    around them, so every action has a next frame to predict.
 
     Returns dicts of:
-        obs:     float32 (history_size, 3, image_size, image_size) in [0, 1]
+        obs:     float32 (history_size + 1, 3, image_size, image_size) in [0, 1]
         actions: float32 (history_size, action_dim)
         rewards: float32 (history_size,)
     """
@@ -115,7 +116,7 @@ class GymnasiumDataset(Dataset):
         rewards = torch.from_numpy(episode["rewards"][start:end])
 
         return {
-            "obs": to_obs(episode["frames"][start:end]),
+            "obs": to_obs(episode["frames"][start : end + 1]),
             "actions": actions,
             "rewards": rewards,
         }

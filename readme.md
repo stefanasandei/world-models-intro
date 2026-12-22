@@ -31,7 +31,7 @@ Fundamental:
 - Latent World Models Should Plan with Distances Along the Latent Manifold: https://www.alphaxiv.org/abs/2610.25013
 
 Improvements:
-- Fast LeWorldModel: https://www.alphaxiv.org/abs/2603.19312
+- Fast LeWorldModel: https://www.alphaxiv.org/abs/2606.26217
 - HIJP: https://www.alphaxiv.org/abs/2610.23615
 
 Future directions:

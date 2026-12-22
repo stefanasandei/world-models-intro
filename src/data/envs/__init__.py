@@ -1,6 +1,3 @@
-"""Env specific settings, one module per env: action repeat, how to collect
-data (make_dataset kwargs) and the goal frame."""
-
 import gymnasium as gym
 
 from ..data import make_dataset
@@ -19,7 +16,6 @@ def make_env(env_id):
 
 
 def collect(env_id, n_samples, **kwargs):
-    """make_dataset with the env's wrappers and collection settings."""
     env = make_env(env_id)
     kwargs = {**ENVS.get(env_id, {}).get("collect", {}), **kwargs}
     dataset = make_dataset(env, n_samples, **kwargs)

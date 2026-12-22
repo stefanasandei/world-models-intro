@@ -141,20 +141,20 @@ class LeWorldModel(nn.Module):
         pred = self.predictor(z, self.action_encoder(actions))
         return self.pred_proj(pred.flatten(0, 1)).reshape(*z.shape)
 
-    def forward(self, x, actions):
-        z = self.encode(x)
-        return self.predict(z, actions)
+    def forward(self, obs, actions):
+        # obs: (B, T + 1, 3, H, W), actions: (B, T, A)
+        # -> latents (B, T + 1, D) and predictions (B, T, D) of latents[:, 1:]
+        embd = self.encode(obs)
+        return embd, self.predict(embd[:, :-1], actions)
 
     def loss(self, obs, actions, lambd=0.1):
-        embd = self.encode(obs)
-        embd_next = self.predict(embd, actions)
+        with torch.autocast(obs.device.type, torch.bfloat16):
+            embd, embd_next = self(obs, actions)
+        embd, embd_next = embd.float(), embd_next.float()
 
-        pred_loss = F.mse_loss(embd[:, 1:], embd_next[:, :-1])
-
-        reg_loss = torch.mean(SIGReg(embd.transpose(0, 1)))
-
-        loss = pred_loss + lambd * reg_loss
-        return loss
+        pred_loss = F.mse_loss(embd[:, 1:], embd_next)
+        reg_loss = SIGReg(embd.transpose(0, 1))
+        return pred_loss + lambd * reg_loss, pred_loss, reg_loss
 
     @torch.no_grad()
     def recalibrate(self, loader):
@@ -184,8 +184,8 @@ if __name__ == "__main__":
     obs = torch.randn(1, 5, 3, 224, 224)  # 5 frames
     print(model.encode(obs).shape)
 
-    obs = torch.randn(1, 5, 3, 224, 224)
+    obs = torch.randn(1, 6, 3, 224, 224)  # one more frame than actions
     act = torch.randn(1, 5, 10)
-    print(model(obs, act).shape)
+    print([x.shape for x in model(obs, act)])
 
     print(model.loss(obs, act))

@@ -2,7 +2,7 @@ import numpy as np
 
 
 def random_state(env, observation):
-    """Start anywhere in the observation space instead of the valley."""
+    # Start anywhere in the observation space instead of the valley.
     state = env.observation_space.sample().astype(np.float64)
     env.unwrapped.state = state
     return state
@@ -21,10 +21,15 @@ def pump(eps):
 
 
 def goal(env):
-    """The car parked on the flag."""
     env.reset()
+    # The car parked on the flag.
     env.unwrapped.state = np.array([env.unwrapped.goal_position, 0.0])
     return env.render()
 
 
-CONFIG = {"repeat": 4, "collect": {"policy": pump(eps=0.5)}, "goal": goal}
+CONFIG = {
+    "repeat": 4,
+    "noop": 1,
+    "collect": {"policy": pump(eps=0.5)},
+    "goal": goal,
+}
