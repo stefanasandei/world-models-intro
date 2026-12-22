@@ -4,7 +4,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from data import ENVS, resize, to_obs
+from data import resize, to_obs
 
 
 class CEMSolver:
@@ -79,21 +79,22 @@ def play_episode(env, solver, cost_fn):
 
     env.reset()
     frames = deque([resize(env.render())] * n, maxlen=n)
-    actions = deque([one_hot[ENVS[env.spec.id]["noop"]]] * (n - 1), maxlen=n - 1)
+    actions = deque([one_hot[env.noop]] * (n - 1), maxlen=n - 1)
 
-    probs, episode_over = None, False
+    probs, episode_return, episode_over = None, 0.0, False
     while not episode_over:
         z = solver.model.encode(to_obs(np.stack(frames)).unsqueeze(0).to(device))
         past = torch.stack(list(actions)).unsqueeze(0)
         probs = solver.plan(z, past, cost_fn, probs)
         action = int(probs[0].argmax())
 
-        _, _, terminated, truncated, _ = env.step(action)
+        _, reward, terminated, truncated, _ = env.step(action)
+        episode_return += reward
         frame = env.render()
         frames.append(resize(frame))
         actions.append(one_hot[action])
         episode_over = terminated or truncated
-        yield frame, terminated
+        yield frame, env.solved(terminated, episode_return)
 
 
 if __name__ == "__main__":

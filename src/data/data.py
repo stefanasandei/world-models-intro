@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from compression import zstd
 from PIL import Image
 from torch.utils.data import Dataset
 from tqdm import tqdm
@@ -16,41 +17,31 @@ def resize(frame, image_size=IMAGE_SIZE):
 
 
 def to_obs(frames):
-    """uint8 (..., H, W, 3) frames -> float32 (..., 3, H, W) in [0, 1]"""
-    return torch.from_numpy(frames).movedim(-1, -3).float() / 255.0
+    # uint8 (..., H, W, 3) -> float32 (..., 3, H, W) in [0, 1]
+    return torch.as_tensor(frames).movedim(-1, -3).float() / 255.0
 
 
-def random_policy(env, observation):
-    return env.action_space.sample()
-
-
-def make_dataset(
-    env, n_samples, image_size=IMAGE_SIZE, policy=random_policy, reset=None, seed=None
-):
-    env_id = env.spec.id
+def make_dataset(env, n_samples, seed=None):
     env.reset(seed=seed)
     env.action_space.seed(seed)
-    env.observation_space.seed(seed)
     action_dim = env.action_space.n
     one_hot = np.eye(action_dim, dtype=np.float32)
 
     episodes = []
     n_frames = 0
 
-    with tqdm(total=n_samples, desc=env_id, unit="frame") as bar:
+    with tqdm(total=n_samples, desc=env.id, unit="frame") as bar:
         while n_frames < n_samples:
             observation, _ = env.reset()
-            if reset is not None:
-                observation = reset(env, observation)
-            frames = [resize(env.render(), image_size)]
+            frames = [resize(env.render())]
             actions, rewards, states = [], [], []
 
             episode_over = False
             while not episode_over:
-                action = policy(env, observation)
+                action = env.policy(observation)
                 observation, reward, terminated, truncated, _ = env.step(action)
 
-                frames.append(resize(env.render(), image_size))
+                frames.append(resize(env.render()))
                 actions.append(one_hot[action])
                 rewards.append(float(reward))
                 states.append(observation)
@@ -69,19 +60,34 @@ def make_dataset(
                 }
             )
 
-    return {"env_id": env_id, "action_dim": action_dim, "episodes": episodes}
+    return {"env_id": env.id, "action_dim": action_dim, "episodes": episodes}
+
+
+def compress(frames):
+    # whole episodes: consecutive frames are nearly identical
+    return {"shape": frames.shape, "zstd": zstd.compress(frames.tobytes())}
+
+
+def decompress(frames):
+    # bytearray, as torch wants writable memory
+    data = bytearray(zstd.decompress(frames["zstd"]))
+    return np.frombuffer(data, dtype=np.uint8).reshape(frames["shape"])
 
 
 def cache_dataset(dataset, path):
+    episodes = [{**e, "frames": compress(e["frames"])} for e in dataset["episodes"]]
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as f:
-        pickle.dump(dataset, f)
+        pickle.dump({**dataset, "episodes": episodes}, f)
     return path
 
 
 def load_dataset(path):
     with open(path, "rb") as f:
-        return pickle.load(f)
+        dataset = pickle.load(f)
+    for episode in dataset["episodes"]:
+        episode["frames"] = decompress(episode["frames"])
+    return dataset
 
 
 class GymnasiumDataset(Dataset):
@@ -89,7 +95,7 @@ class GymnasiumDataset(Dataset):
     around them, so every action has a next frame to predict.
 
     Returns dicts of:
-        obs:     float32 (history_size + 1, 3, image_size, image_size) in [0, 1]
+        obs:     uint8 (history_size + 1, image_size, image_size, 3), see `to_obs`
         actions: float32 (history_size, action_dim)
         rewards: float32 (history_size,)
     """
@@ -116,7 +122,7 @@ class GymnasiumDataset(Dataset):
         rewards = torch.from_numpy(episode["rewards"][start:end])
 
         return {
-            "obs": to_obs(episode["frames"][start : end + 1]),
+            "obs": torch.from_numpy(episode["frames"][start : end + 1]),
             "actions": actions,
             "rewards": rewards,
         }

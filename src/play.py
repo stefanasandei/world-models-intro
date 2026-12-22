@@ -10,7 +10,14 @@ import pygame
 import torch
 
 from cost import GraphDistance, encode_episodes, goal_distance
-from data import ENVS, load_dataset, make_env, resize, to_obs
+from data import (
+    CHECKPOINT_PATH,
+    DATASET_PATH,
+    Env,
+    load_dataset,
+    resize,
+    to_obs,
+)
 from model import LeWorldModel
 from solver import CEMSolver, play_episode
 
@@ -20,22 +27,22 @@ seed = 67
 torch.random.manual_seed(seed)
 torch.set_grad_enabled(False)
 
-env = make_env("MountainCar-v0")
+env = Env()
 action_dim = env.action_space.n
 
 # 1. model
 model = LeWorldModel(action_dim=action_dim, history_size=3).to(device)
-model.load_state_dict(torch.load("./cache/lewm-mountaincar.pt", map_location=device))
+model.load_state_dict(torch.load(CHECKPOINT_PATH, map_location=device))
 model.predict = torch.compile(model.predict, mode="reduce-overhead")  # cuda graphs
 
 solver = CEMSolver(model)
 
 # 2. cost
 env.reset(seed=seed)
-goal_frame = ENVS["MountainCar-v0"]["goal"](env)
+goal_frame = env.goal()
 goal = model.encode(to_obs(resize(goal_frame)).unsqueeze(0).to(device))
 
-episodes = load_dataset("./cache/mountaincar-v0.pkl")["episodes"]
+episodes = load_dataset(DATASET_PATH)["episodes"]
 latents = encode_episodes(model, episodes)
 
 COSTS = {
@@ -48,7 +55,7 @@ cost_fn = COSTS[sys.argv[1] if len(sys.argv) > 1 else "graph"]()
 pygame.init()
 height, width = goal_frame.shape[:2]
 screen = pygame.display.set_mode((2 * width, height))  # current | goal
-pygame.display.set_caption("CEM planner - MountainCar-v0")
+pygame.display.set_caption(f"CEM planner - {env.id}")
 clock = pygame.time.Clock()
 
 

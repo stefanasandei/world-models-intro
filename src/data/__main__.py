@@ -1,11 +1,8 @@
-from pathlib import Path
+from . import DATASET_PATH, Env, GymnasiumDataset, cache_dataset, make_dataset
 
-from . import GymnasiumDataset, cache_dataset, collect
+seed = 0  # not the seed of eval.py, which needs unseen episodes
+if not DATASET_PATH.exists():
+    cache_dataset(make_dataset(Env(), 10_000, seed=seed), DATASET_PATH)
 
-env_id = "MountainCar-v0"
-path = Path(__file__).resolve().parents[2] / "cache" / "mountaincar-v0.pkl"
-if not path.exists():
-    cache_dataset(collect(env_id, 10_000), path)
-
-ds = GymnasiumDataset(path, history_size=3)
+ds = GymnasiumDataset(DATASET_PATH, history_size=3)
 print(len(ds), ds[0]["obs"].shape, ds[0]["actions"].shape)

@@ -5,7 +5,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 import wandb
-from data import GymnasiumDataset
+from data import CHECKPOINT_PATH, DATASET_PATH, GymnasiumDataset, to_obs
 from model import LeWorldModel
 
 # 0. setup
@@ -17,8 +17,14 @@ torch.random.manual_seed(seed)
 run = wandb.init(project="leworldmodel")
 
 # 1. data
-dataset = GymnasiumDataset("./cache/mountaincar-v0.pkl")
-loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=True)
+dataset = GymnasiumDataset(DATASET_PATH)
+loader = DataLoader(
+    dataset,
+    batch_size=batch_size,
+    shuffle=True,
+    drop_last=True,
+    pin_memory=device == "cuda",
+)
 
 batch = next(iter(loader))
 print("First dataset batch:")
@@ -26,7 +32,7 @@ print({k: batch[k].shape for k in batch})
 
 # 2. model
 model = LeWorldModel(action_dim=dataset.action_dim, history_size=3).to(device)
-# model.load_state_dict(torch.load("./cache/lewm-mountaincar.pt"))
+# model.load_state_dict(torch.load(CHECKPOINT_PATH))
 model.encoder.compile()
 model.predictor.compile()
 
@@ -44,9 +50,10 @@ for epoch in range(epochs):
     avg_loss = 0.0
 
     for batch in tqdm(loader):
-        batch = {k: batch[k].to(device) for k in batch}
+        batch = {k: batch[k].to(device, non_blocking=True) for k in batch}
+        obs = to_obs(batch["obs"])
 
-        loss, pred_loss, reg_loss = model.loss(batch["obs"], batch["actions"], lambd)
+        loss, pred_loss, reg_loss = model.loss(obs, batch["actions"], lambd)
 
         optimizer.zero_grad()
         loss.backward()
@@ -71,4 +78,4 @@ print("Training done!")
 
 # eval mode batch norm stats must match the batch stats seen during training
 model.recalibrate(DataLoader(dataset, batch_size=batch_size, shuffle=True))
-torch.save(model.state_dict(), "./cache/lewm-mountaincar.pt")
+torch.save(model.state_dict(), CHECKPOINT_PATH)

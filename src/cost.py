@@ -14,7 +14,10 @@ def encode_episodes(model, episodes, chunk=256):
     device = next(model.parameters()).device
     return [
         torch.cat(
-            [model.encode(x.to(device)) for x in to_obs(e["frames"]).split(chunk)]
+            [
+                model.encode(to_obs(x.to(device)))
+                for x in torch.from_numpy(e["frames"]).split(chunk)
+            ]
         )
         for e in episodes
     ]

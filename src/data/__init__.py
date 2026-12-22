@@ -6,16 +6,16 @@ from .data import (
     resize,
     to_obs,
 )
-from .envs import ENVS, collect, make_env
+from .envs import CHECKPOINT_PATH, DATASET_PATH, Env
 
 __all__ = [
-    "ENVS",
+    "CHECKPOINT_PATH",
+    "DATASET_PATH",
+    "Env",
     "GymnasiumDataset",
     "cache_dataset",
-    "collect",
     "load_dataset",
     "make_dataset",
-    "make_env",
     "resize",
     "to_obs",
 ]

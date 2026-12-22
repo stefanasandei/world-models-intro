@@ -5,6 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchvision.models.vision_transformer import VisionTransformer
 
+from data import to_obs
 from loss import SIGReg
 
 
@@ -170,7 +171,7 @@ class LeWorldModel(nn.Module):
             bn.train()
 
         for batch in loader:
-            self(batch["obs"].to(device), batch["actions"].to(device))
+            self(to_obs(batch["obs"].to(device)), batch["actions"].to(device))
 
         for bn in bns:
             bn.momentum = 0.1

@@ -4,10 +4,12 @@ Work in progress.
 
 ## How to run
 
-1. generate the dataset (mountain car env by default)
+To switch environments: subclass `BaseEnv` like `src/data/envs/mountaincar.py` does, and set `Env` in `src/data/envs/__init__.py`.
+
+1. generate the dataset (mountain car by default)
 
 ```
-python3 -m src.data # will cache a pkl dataset to ./cache
+python3 -m src.data # will cache a dataset to ./cache (needs python 3.14+)
 ```
 
 2. Train your world model
@@ -15,6 +17,26 @@ python3 -m src.data # will cache a pkl dataset to ./cache
 ```
 python3 ./src/main.py
 ```
+
+3. Evaluate it, prints the table below
+
+```
+python3 ./src/eval.py
+```
+
+## Results
+
+| MountainCar-v0 | |
+|---|---|
+| planning success | 44/50 |
+| mean steps to the goal | 40.705 |
+| rollout error | 0.007 / 0.042 / 0.122 / 0.486 |
+| rollout error, copying the last frame | 0.363 / 1.446 / 1.768 / 1.799 |
+| position probe R^2 | 0.999 |
+| velocity probe R^2 | 0.981 |
+| rollout position error | 0.023 / 0.029 / 0.048 / 0.117 |
+
+Rollout metrics are after 1 / 5 / 10 / 20 predicted steps. Rollout error is normalized by the latent variance, position error is in env units (the track is 1.8 long). An episode is at most 50 steps.
 
 ## Papers
 

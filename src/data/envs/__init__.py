@@ -1,23 +1,10 @@
-import gymnasium as gym
+from pathlib import Path
 
-from ..data import make_dataset
-from ..wrappers import ActionRepeat
-from . import mountaincar
+from .mountaincar import MountainCar
 
-ENVS = {
-    "MountainCar-v0": mountaincar.CONFIG,
-}
+Env = MountainCar  # the env every script uses
 
-
-def make_env(env_id):
-    repeat = ENVS.get(env_id, {}).get("repeat", 1)
-    env = gym.make(env_id, render_mode="rgb_array")
-    return ActionRepeat(env, repeat) if repeat > 1 else env
-
-
-def collect(env_id, n_samples, **kwargs):
-    env = make_env(env_id)
-    kwargs = {**ENVS.get(env_id, {}).get("collect", {}), **kwargs}
-    dataset = make_dataset(env, n_samples, **kwargs)
-    env.close()
-    return dataset
+_name = Env.id.split("-")[0].lower()
+_cache = Path(__file__).resolve().parents[3] / "cache"
+DATASET_PATH = _cache / f"{_name}.pkl.zst"
+CHECKPOINT_PATH = _cache / f"lewm-{_name}.pt"
