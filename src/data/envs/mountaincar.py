@@ -1,27 +1,19 @@
 import numpy as np
 from sklearn.linear_model import LinearRegression
-from sklearn.metrics import r2_score
 from sklearn.neighbors import KNeighborsRegressor
 
-from .base import BaseEnv
-
-
-def fit_probe(probe, X, y, split):
-    probe.fit(np.concatenate(X[:split]), np.concatenate(y[:split]))
-    pred = probe.predict(np.concatenate(X[split:]))
-    return probe, r2_score(np.concatenate(y[split:]), pred)
+from .base import BaseEnv, fit_probe
 
 
 class MountainCar(BaseEnv):
     id = "MountainCar-v0"
     repeat = 4
     noop = 1
+    n_samples = 100_000
 
-    def policy(self, observation):
-        # push along the velocity to swing up the hill, half of the time
-        if self.unwrapped.np_random.random() < 0.5:
-            return self.action_space.sample()
-        return 2 if observation[1] >= 0 else 0
+    def random_state(self, rng):
+        space = self.unwrapped.observation_space
+        self.unwrapped.state = rng.uniform(space.low, space.high)
 
     def goal(self):
         self.reset()

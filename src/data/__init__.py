@@ -1,6 +1,8 @@
 from .data import (
     GymnasiumDataset,
+    LayoutBatchSampler,
     cache_dataset,
+    decompress,
     load_dataset,
     make_dataset,
     resize,
@@ -13,7 +15,9 @@ __all__ = [
     "DATASET_PATH",
     "Env",
     "GymnasiumDataset",
+    "LayoutBatchSampler",
     "cache_dataset",
+    "decompress",
     "load_dataset",
     "make_dataset",
     "resize",

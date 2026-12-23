@@ -28,15 +28,22 @@ python3 ./src/eval.py
 
 | MountainCar-v0 | |
 |---|---|
-| planning success | 44/50 |
-| mean steps to the goal | 40.705 |
-| rollout error | 0.007 / 0.042 / 0.122 / 0.486 |
-| rollout error, copying the last frame | 0.363 / 1.446 / 1.768 / 1.799 |
-| position probe R^2 | 0.999 |
-| velocity probe R^2 | 0.981 |
-| rollout position error | 0.023 / 0.029 / 0.048 / 0.117 |
+| planning success | 50/50 |
+| mean steps to the goal | 34.680 |
+| rollout error | 0.022 / 0.048 / 0.107 / 0.243 |
+| rollout error, copying the last frame | 0.441 / 0.812 / 0.851 / 1.243 |
+| position probe R^2 | 0.995 |
+| velocity probe R^2 | 0.582 |
+| rollout position error | 0.052 / 0.062 / 0.082 / 0.119 |
 
-Rollout metrics are after 1 / 5 / 10 / 20 predicted steps. Rollout error is normalized by the latent variance, position error is in env units (the track is 1.8 long). An episode is at most 50 steps.
+One trained model, 50/50 on a second evaluation seed too. Rollout metrics are after 1 / 2 / 5 / 10 predictions of 5 actions each. Rollout error is normalized by the latent variance, position error is in env units (the track is 1.8 long). An episode is at most 50 steps.
+
+`LunarLander` is implemented, but it's not solved yet.
+
+Training uses pixels and random actions from random states, no rewards, success labels or simulator state. Main differences from LeWM:
+- an inverse dynamics loss, and SIGReg per layout (e.g. terrain) with a weight of 0.02
+- the predictor is also trained on its own rollouts, planning fails without it
+- the goal distance is whitened: a few latent directions hold most of the variance, and the plain distance fails (still exploring this aspect)
 
 ## Papers
 
@@ -51,6 +58,7 @@ Fundamental:
 - LeWorldModel: https://www.alphaxiv.org/abs/2603.19312
 - When Does LeJEPA Learn a World Model: https://www.alphaxiv.org/abs/2605.26379
 - Latent World Models Should Plan with Distances Along the Latent Manifold: https://www.alphaxiv.org/abs/2610.25013
+- Preserving Unstable Modes Through Inverse Dynamics in JEPA World Models: https://alphaxiv.org/abs/2610.07540
 
 Improvements:
 - Fast LeWorldModel: https://www.alphaxiv.org/abs/2606.26217

@@ -2,7 +2,7 @@ import torch
 
 
 def SIGReg(proj, knots=17, num_proj=1024):
-    # proj: (T, B, D) latent embeddings
+    # proj: (..., B, D) latent embeddings
     t = torch.linspace(0, 3, knots, device=proj.device)
     dt = 3 / (knots - 1)
     weights = torch.full((knots,), 2 * dt, device=proj.device)

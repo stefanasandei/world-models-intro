@@ -113,8 +113,10 @@ def make_projector(dim=192, hidden_dim=2048):
 
 
 class LeWorldModel(nn.Module):
-    def __init__(self, action_dim=10, history_size=3):
+    def __init__(self, action_dim=10, history_size=3, chunk=1):
         super().__init__()
+        self.action_dim = action_dim
+        self.chunk = chunk  # actions per prediction
         self.encoder = VisionTransformer(
             image_size=224,
             patch_size=14,  # 224 / 14 -> 16x16 = 256 patches
@@ -129,9 +131,16 @@ class LeWorldModel(nn.Module):
         self.encoder.heads = nn.Identity()
         self.projector = make_projector()
 
-        self.action_encoder = ActionEmbedder(action_dim=action_dim, emb_dim=192)
+        self.action_encoder = ActionEmbedder(action_dim=chunk * action_dim, emb_dim=192)
         self.predictor = Predictor(history_size=history_size)
         self.pred_proj = make_projector()
+
+        # guesses the actions between two latents, only used in training
+        self.inverse = nn.Sequential(
+            nn.Linear(2 * 192, 256), nn.GELU(), nn.Linear(256, chunk * action_dim)
+        )
+        # for the planning cost, computed after training
+        self.register_buffer("whiten", torch.eye(192))
 
     def encode(self, x):
         shape = x.shape[:-3]
@@ -142,20 +151,46 @@ class LeWorldModel(nn.Module):
         pred = self.predictor(z, self.action_encoder(actions))
         return self.pred_proj(pred.flatten(0, 1)).reshape(*z.shape)
 
+    def rollout(self, z, past_actions, actions):
+        # z: (1 or N, H, D), past_actions: (1 or N, H - 1, A), actions: (N, T, A)
+        # -> (N, T, D), every prediction is fed back in as history
+        z = z.expand(actions.size(0), -1, -1)
+        past = past_actions.expand(actions.size(0), -1, -1)
+
+        latents = []
+        for action in actions.unbind(dim=1):
+            act = torch.cat([past, action[:, None]], dim=1)
+            # the same precision as in training: whitening magnifies rounding errors
+            with torch.autocast(z.device.type, torch.bfloat16):
+                pred = self.predict(z, act)[:, -1:].float()
+            z = torch.cat([z[:, 1:], pred], dim=1)
+            past = act[:, 1:]
+            latents.append(z[:, -1])
+        return torch.stack(latents, dim=1)
+
     def forward(self, obs, actions):
         # obs: (B, T + 1, 3, H, W), actions: (B, T, A)
         # -> latents (B, T + 1, D) and predictions (B, T, D) of latents[:, 1:]
         embd = self.encode(obs)
         return embd, self.predict(embd[:, :-1], actions)
 
-    def loss(self, obs, actions, lambd=0.1):
+    def inverse_loss(self, embd, actions):
+        """Keeps what the actions change in the latents, even if it's only a few pixels."""
+        logits = self.inverse(torch.cat([embd[:, :-1], embd[:, 1:]], dim=-1))
+        shape = (-1, self.action_dim)  # one-hot, `chunk` per prediction
+        return F.cross_entropy(logits.reshape(shape), actions.reshape(shape))
+
+    def loss(self, obs, actions, lambd=0.1, n_layouts=1):
         with torch.autocast(obs.device.type, torch.bfloat16):
             embd, embd_next = self(obs, actions)
         embd, embd_next = embd.float(), embd_next.float()
 
         pred_loss = F.mse_loss(embd[:, 1:], embd_next)
-        reg_loss = SIGReg(embd.transpose(0, 1))
-        return pred_loss + lambd * reg_loss, pred_loss, reg_loss
+        # per layout, so telling layouts apart doesn't help to look Gaussian
+        reg_loss = SIGReg(embd.unflatten(0, (n_layouts, -1)).transpose(1, 2))
+        inverse_loss = self.inverse_loss(embd, actions)
+        loss = pred_loss + lambd * reg_loss + inverse_loss
+        return loss, pred_loss, reg_loss, inverse_loss
 
     @torch.no_grad()
     def recalibrate(self, loader):
@@ -186,7 +221,7 @@ if __name__ == "__main__":
     print(model.encode(obs).shape)
 
     obs = torch.randn(1, 6, 3, 224, 224)  # one more frame than actions
-    act = torch.randn(1, 5, 10)
+    act = torch.eye(10)[torch.randint(10, (1, 5))]
     print([x.shape for x in model(obs, act)])
 
     print(model.loss(obs, act))

@@ -1,23 +1,10 @@
-"""Plan through the world model with CEM.
-
-python3 ./src/play.py graph   # steps to the goal along recorded transitions (default)
-python3 ./src/play.py goal    # latent distance to the goal frame
-"""
-
-import sys
+"""Plan through the world model with CEM, towards the goal frame."""
 
 import pygame
 import torch
 
-from cost import GraphDistance, encode_episodes, goal_distance
-from data import (
-    CHECKPOINT_PATH,
-    DATASET_PATH,
-    Env,
-    load_dataset,
-    resize,
-    to_obs,
-)
+from cost import goal_distance
+from data import CHECKPOINT_PATH, Env, resize, to_obs
 from model import LeWorldModel
 from solver import CEMSolver, play_episode
 
@@ -31,7 +18,7 @@ env = Env()
 action_dim = env.action_space.n
 
 # 1. model
-model = LeWorldModel(action_dim=action_dim, history_size=3).to(device)
+model = LeWorldModel(action_dim=action_dim, chunk=env.chunk).to(device)
 model.load_state_dict(torch.load(CHECKPOINT_PATH, map_location=device))
 model.predict = torch.compile(model.predict, mode="reduce-overhead")  # cuda graphs
 
@@ -41,15 +28,7 @@ solver = CEMSolver(model)
 env.reset(seed=seed)
 goal_frame = env.goal()
 goal = model.encode(to_obs(resize(goal_frame)).unsqueeze(0).to(device))
-
-episodes = load_dataset(DATASET_PATH)["episodes"]
-latents = encode_episodes(model, episodes)
-
-COSTS = {
-    "goal": lambda: goal_distance(goal),
-    "graph": lambda: GraphDistance(latents, goal),
-}
-cost_fn = COSTS[sys.argv[1] if len(sys.argv) > 1 else "graph"]()
+cost_fn = goal_distance(goal, model.whiten)
 
 # 3. play
 pygame.init()

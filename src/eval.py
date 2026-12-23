@@ -1,16 +1,8 @@
 import numpy as np
 import torch
 
-from cost import GraphDistance, encode_episodes
-from data import (
-    CHECKPOINT_PATH,
-    DATASET_PATH,
-    Env,
-    load_dataset,
-    make_dataset,
-    resize,
-    to_obs,
-)
+from cost import encode_episodes, goal_distance
+from data import CHECKPOINT_PATH, Env, make_dataset, resize, to_obs
 from model import LeWorldModel
 from solver import CEMSolver, play_episode
 
@@ -26,7 +18,7 @@ dataset = make_dataset(env, 4000, seed=seed)
 episodes = dataset["episodes"]
 split = int(0.7 * len(episodes))
 
-model = LeWorldModel(action_dim=dataset["action_dim"], history_size=3).to(device)
+model = LeWorldModel(action_dim=dataset["action_dim"], chunk=env.chunk).to(device)
 model.load_state_dict(torch.load(CHECKPOINT_PATH, map_location=device))
 model.predict = torch.compile(model.predict, mode="reduce-overhead")  # cuda graphs
 
@@ -36,25 +28,28 @@ history_size = solver.history_size
 latents = encode_episodes(model, episodes)  # (T + 1, D) per episode
 
 # 2. open loop rollouts: predict `horizon` latents from recorded actions
-horizon, stride = 20, 5
+horizon, stride = 10, 5
+size = history_size - 1 + horizon  # chunks per window
 rollouts, targets, last, states = [], [], [], []
 
 for z, episode in zip(latents[split:], episodes[split:]):
     actions = torch.from_numpy(episode["actions"]).to(device)
 
-    for t in range(0, len(z) - history_size - horizon + 1, stride):
-        # frames[t : t + H] with actions[t : t + H - 1] as history,
-        # actions[t + H - 1 :] lead to frames[t + H :]
-        end = t + history_size
-        rollout = solver.rollout(
-            z[t:end].unsqueeze(0),
-            actions[t : end - 1].unsqueeze(0),
-            actions[end - 1 : end - 1 + horizon].unsqueeze(0),
+    for t in range(0, len(z) - size * env.chunk, stride):
+        # the first H frames with H - 1 chunks of actions as history,
+        # the other chunks lead to the other frames
+        end = t + size * env.chunk
+        window = z[t : end + 1 : env.chunk]
+        chunks = actions[t:end].view(1, size, -1)
+        rollout = model.rollout(
+            window[:history_size].unsqueeze(0),
+            chunks[:, : history_size - 1],
+            chunks[:, history_size - 1 :],
         )
         rollouts.append(rollout[0])
-        targets.append(z[end : end + horizon])
-        last.append(z[end - 1 : end])
-        states.append(episode["states"][end - 1 : end - 1 + horizon])
+        targets.append(window[history_size:])
+        last.append(window[history_size - 1 : history_size])
+        states.append(episode["states"][t - 1 + env.chunk : end : env.chunk][-horizon:])
 
 rollouts, targets, last = [torch.stack(x) for x in (rollouts, targets, last)]
 z_var = torch.cat(latents).var(dim=0).sum()
@@ -70,9 +65,7 @@ n_episodes = 50
 env.reset(seed=seed)
 goal_frame = resize(env.goal())
 goal = model.encode(to_obs(goal_frame).unsqueeze(0).to(device))
-
-recorded = load_dataset(DATASET_PATH)["episodes"]
-cost_fn = GraphDistance(encode_episodes(model, recorded), goal)
+cost_fn = goal_distance(goal, model.whiten)
 
 steps = []  # to the goal, for the solved episodes
 for _ in range(n_episodes):
@@ -99,7 +92,7 @@ metrics = {
 
 def fmt(value):
     if isinstance(value, np.ndarray):  # one value per rollout step
-        return " / ".join(f"{value[k - 1]:.3f}" for k in (1, 5, 10, 20))
+        return " / ".join(f"{value[k - 1]:.3f}" for k in (1, 2, 5, 10))
     return value if isinstance(value, str) else f"{value:.3f}"
 
 
