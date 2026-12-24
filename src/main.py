@@ -1,131 +1,176 @@
+from pathlib import Path
+
+import hydra
+import numpy as np
 import torch
-import torch.nn.functional as F
-from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from omegaconf import OmegaConf
+from torch.nn.utils import clip_grad_norm_
+from torch.nn.utils.rnn import pad_sequence
+from torch.optim import AdamW, Muon
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 import wandb
 from cost import encode_episodes, whitening
 from data import (
-    CHECKPOINT_PATH,
-    DATASET_PATH,
-    Env,
     GymnasiumDataset,
     LayoutBatchSampler,
+    count_windows,
+    take_windows,
     to_obs,
 )
+from loss import cosine
 from model import LeWorldModel
+from reward import train_reward_head
 
-# 0. setup
-batch_size = 128
-n_layouts = 4  # per batch
-device = "cuda" if torch.cuda.is_available() else "cpu"
-seed = 67
-torch.random.manual_seed(seed)
 
-run = wandb.init(project="leworldmodel")
+def make_optimizers(model, lr, muon_lr=None):
+    """AdamW, and Muon for the weights inside the transformers if it has a lr."""
+    if muon_lr is None:
+        return [AdamW(model.parameters(), lr=lr)]
 
-# 1. data
-dataset = GymnasiumDataset(DATASET_PATH, chunk=Env.chunk)
-loader = DataLoader(
-    dataset,
-    batch_sampler=LayoutBatchSampler(dataset, batch_size, n_layouts),
-    num_workers=8,
-    persistent_workers=True,
-    multiprocessing_context="fork",  # shares the dataset instead of copying it
-    pin_memory=device == "cuda",
-)
+    is_muon = lambda name, p: (
+        p.ndim == 2 and ("layers" in name or "blocks" in name) and "adaLN" not in name
+    )
+    params = list(model.named_parameters())
+    return [
+        AdamW([p for name, p in params if not is_muon(name, p)], lr=lr),
+        Muon(
+            [p for name, p in params if is_muon(name, p)], lr=muon_lr, weight_decay=0.01
+        ),
+    ]
 
-batch = next(iter(loader))
-print("First dataset batch:")
-print({k: batch[k].shape for k in batch})
 
-# 2. model
-model = LeWorldModel(action_dim=dataset.action_dim, chunk=Env.chunk).to(device)
-# model.load_state_dict(torch.load(CHECKPOINT_PATH))
-model.encoder.compile()
-model.predictor.compile()
+def train(model, loader, cfg, run):
+    model.encoder.encoder.layers.compile()
+    model.predictor.compile()
 
-# 3. training
-epochs = 3
-lr = 2e-4
-lambd = 0.02
+    optimizers = make_optimizers(model, cfg.lr, cfg.muon_lr)
+    steps = cfg.epochs * len(loader)
+    schedulers = [cosine(x, steps, cfg.warmup) for x in optimizers]
+    device = next(model.parameters()).device
 
-optimizer = AdamW(model.parameters(), lr=lr)
-scheduler = CosineAnnealingLR(optimizer, T_max=epochs * len(loader))
+    model.train()
+    print(f"Training for {cfg.epochs} epochs")
+    for epoch in range(cfg.epochs):
+        avg_loss = 0.0
 
-model.train()
-print(f"Training for {epochs} epochs")
-for epoch in range(epochs):
-    avg_loss = 0.0
+        for batch in tqdm(loader):
+            batch = {k: batch[k].to(device, non_blocking=True) for k in batch}
+            loss, parts = model.loss(
+                to_obs(batch["obs"]),
+                batch["actions"],
+                batch["mask"],
+                cfg.lambd,
+                cfg.n_layouts,
+                cfg.pool_steps,
+                cfg.horizon,
+            )
 
-    for batch in tqdm(loader):
-        batch = {k: batch[k].to(device, non_blocking=True) for k in batch}
-        obs = to_obs(batch["obs"])
+            model.zero_grad()
+            loss.backward()
+            clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            for x in (*optimizers, *schedulers):
+                x.step()
 
-        loss, pred_loss, reg_loss, inverse_loss = model.loss(
-            obs, batch["actions"], lambd, n_layouts
-        )
+            avg_loss += loss.item()
+            run.log(
+                {
+                    "loss": loss.item(),
+                    **{f"{k}_loss": v.item() for k, v in parts.items()},
+                    "ratio": cfg.lambd * parts["reg"].item() / parts["pred"].item(),
+                    "lr": schedulers[0].get_last_lr()[0],
+                }
+            )
+
+        avg_loss = avg_loss / len(loader)
+        print(f"epoch {epoch}: avg_loss={avg_loss:.2f}")
+
+    # eval mode batch norm stats must match the batch stats seen during training
+    model.recalibrate(loader)
+
+
+def train_rollouts(model, latents, actions, lengths, cfg, train_cfg, run):
+    """Planning feeds predictions back in, on longer horizons than the loss above. Only
+    for the predictor, on frozen latents, so they can't collapse."""
+    size = model.history_size - 1 + cfg.horizon  # chunks per window
+    starts = [count_windows(n, size, model.chunk) for n in lengths.tolist()]
+    starts = torch.tensor(starts, device=lengths.device)
+
+    model.encoder.requires_grad_(False)
+    model.projector.requires_grad_(False)
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = AdamW(params, lr=cfg.lr)
+    scheduler = cosine(optimizer, cfg.steps, train_cfg.warmup)
+
+    for _ in tqdm(range(cfg.steps)):
+        i = torch.randint(len(latents), (cfg.batch_size,), device=latents.device)
+        t = (torch.rand(len(i), device=i.device) * starts[i]).long()
+        z, a, mask = take_windows(latents, actions, lengths, i, t, size, model.chunk)
+        loss = model.rollout_loss(z, a, mask, cfg.horizon)
 
         optimizer.zero_grad()
         loss.backward()
+        clip_grad_norm_(params, train_cfg.grad_clip)
         optimizer.step()
         scheduler.step()
+        run.log({"rollout_loss": loss.item()})
 
-        avg_loss += loss.item()
-        run.log(
-            {
-                "loss": loss.item(),
-                "pred_loss": pred_loss.item(),
-                "reg_loss": reg_loss.item(),
-                "inverse_loss": inverse_loss.item(),
-                "ratio": lambd * reg_loss.item() / pred_loss.item(),
-                "lr": scheduler.get_last_lr()[0],
-            }
-        )
 
-    avg_loss = avg_loss / len(loader)
-    print(f"epoch {epoch}: avg_loss={avg_loss:.2f}")
-
-print("Training done!")
-
-# eval mode batch norm stats must match the batch stats seen during training
-model.recalibrate(loader)
-
-# 4. rollout training: planning feeds predictions back in, which the loss above never
-# does. Only for the predictor, on frozen latents, so they can't collapse
-steps, batch_size = 5_000, 256
-history_size, horizon = dataset.history_size, 5
-size = history_size - 1 + horizon  # chunks per window
-
-latents = torch.stack(encode_episodes(model, dataset.episodes))
-actions = torch.stack([torch.from_numpy(e["actions"]) for e in dataset.episodes])
-actions = actions.to(device)
-frame_offsets = torch.arange(size + 1, device=device) * Env.chunk
-action_offsets = torch.arange(size * Env.chunk, device=device)
-
-model.encoder.requires_grad_(False)
-model.projector.requires_grad_(False)
-optimizer = AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4)
-scheduler = CosineAnnealingLR(optimizer, T_max=steps)
-
-for _ in tqdm(range(steps)):
-    i = torch.randint(len(latents), (batch_size, 1), device=device)
-    t = torch.randint(actions.size(1) - len(action_offsets) + 1, i.shape, device=device)
-    z = latents[i, t + frame_offsets]
-    a = actions[i, t + action_offsets].view(batch_size, size, -1)
-
-    pred = model.rollout(
-        z[:, :history_size], a[:, : history_size - 1], a[:, history_size - 1 :]
+@hydra.main(config_path="../configs", config_name="config", version_base=None)
+def main(cfg):
+    # 0. setup
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.random.manual_seed(cfg.seed)
+    paths = cfg.paths
+    run = wandb.init(
+        project="leworldmodel", config=OmegaConf.to_container(cfg, resolve=True)
     )
-    loss = F.mse_loss(pred, z[:, history_size:])
 
-    optimizer.zero_grad()
-    loss.backward()
-    optimizer.step()
-    scheduler.step()
-    run.log({"rollout_loss": loss.item()})
+    # 1. data
+    dataset = GymnasiumDataset(paths.dataset, cfg.train.size, cfg.chunk)
+    loader = DataLoader(
+        dataset,
+        batch_sampler=LayoutBatchSampler(
+            dataset, cfg.train.batch_size, cfg.train.n_layouts
+        ),
+        num_workers=cfg.train.num_workers,
+        persistent_workers=True,
+        multiprocessing_context="fork",  # shares the dataset instead of copying it
+        pin_memory=device == "cuda",
+    )
 
-model.whiten.copy_(whitening(latents.flatten(0, 1)))
-torch.save(model.state_dict(), CHECKPOINT_PATH)
+    # 2. world model: pixels and actions only
+    model = LeWorldModel(dataset.action_dim, cfg.chunk, **cfg.model).to(device)
+    train(model, loader, cfg.train, run)
+
+    latents = encode_episodes(model, dataset.episodes)
+    all_latents = torch.cat(latents)
+    latents = pad_sequence(latents, batch_first=True)
+    actions = [torch.from_numpy(e["actions"]) for e in dataset.episodes]
+    lengths = torch.tensor([len(a) for a in actions], device=device)
+    actions = pad_sequence(actions, batch_first=True).to(device)
+
+    train_rollouts(model, latents, actions, lengths, cfg.rollout, cfg.train, run)
+    model.whiten.copy_(whitening(all_latents))
+    del all_latents
+    Path(paths.checkpoint).parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), paths.checkpoint)
+
+    # 3. reward head: the only part that sees rewards, on the frozen world model
+    if cfg.reward_head:
+        labels = np.load(paths.rewards)
+        rewards, ended = [
+            pad_sequence(
+                torch.from_numpy(labels[k]).split(lengths.tolist()), batch_first=True
+            ).to(device)
+            for k in ("rewards", "ended")
+        ]
+        head = train_reward_head(
+            model, latents, actions, lengths, rewards, ended, cfg.reward_head
+        )
+        torch.save(head.state_dict(), paths.reward_head)
+
+
+if __name__ == "__main__":
+    main()

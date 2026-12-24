@@ -1,23 +1,24 @@
+import numpy as np
 import torch
+from tqdm import tqdm
 
 from data import decompress, to_obs
 
-# a cost maps rolled out latents (N, T, D) to one cost per candidate (N,)
+# a cost maps (history (1, H, D), rolled out latents (N, T, D), actions (N, T, chunk * A))
+# to one cost per candidate (N,)
 
 
 @torch.no_grad()
-def encode_episodes(model, episodes, chunk=256):
+def encode_episodes(model, episodes, batch_size=8):
     """Latents (T + 1, D) of every episode's frames."""
     device = next(model.parameters()).device
-    return [
-        torch.cat(
-            [
-                model.encode(to_obs(x.to(device)))
-                for x in torch.from_numpy(decompress(e["frames"])).split(chunk)
-            ]
-        )
-        for e in episodes
-    ]
+    latents = []
+    for i in tqdm(range(0, len(episodes), batch_size), "encoding"):
+        frames = [decompress(e["frames"]) for e in episodes[i : i + batch_size]]
+        x = torch.from_numpy(np.concatenate(frames)).to(device)
+        z = model.encode(to_obs(x))
+        latents += z.split([len(x) for x in frames])
+    return latents
 
 
 def whitening(latents, eps=1e-6):
@@ -32,4 +33,6 @@ def whitening(latents, eps=1e-6):
 
 def goal_distance(goal, whiten):
     """Squared distance to a goal latent (1, D) at the end of the rollout, whitened."""
-    return lambda latents: ((latents[:, -1] - goal) @ whiten).square().sum(dim=-1)
+    return lambda history, latents, actions: (
+        ((latents[:, -1] - goal) @ whiten).square().sum(dim=-1)
+    )

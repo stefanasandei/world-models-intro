@@ -1,0 +1,65 @@
+# Shared settings, `env` picks the environment and overrides them:
+# python3 src/main.py env=lunarlander
+
+defaults:
+  - _self_
+  - env: mountaincar
+  - override hydra/job_logging: none
+
+seed: 67
+chunk: 5 # actions per prediction of the world model
+
+paths:
+  dataset: cache/datasets/${name}.pkl.zst
+  rewards: cache/datasets/${name}-rewards.npz # the world model never sees them
+  checkpoint: cache/checkpoints/${name}.pt
+  reward_head: cache/checkpoints/${name}-reward.pt
+
+data:
+  seed: 0 # not the seed above, evaluation needs unseen episodes
+  n_samples: 100_000 # frames
+  n_chunks: 15 # longest episode
+  tail: null # actions recorded after the end of the episode, null for no limit
+
+model:
+  history_size: 3
+  pixel_range: [0, 1]
+  n_patches: 256 # only encode the most detailed ones, 256 is all of them
+  sincos: false # start the position embeddings as 2D sin-cos
+
+train:
+  epochs: 3
+  batch_size: 128
+  n_layouts: 4 # per batch
+  num_workers: 8
+  size: 3 # chunks per window
+  lr: 2e-4
+  muon_lr: null # Muon for the transformer weights, null for AdamW
+  warmup: 0 # steps
+  grad_clip: .inf
+  lambd: 0.02 # SIGReg
+  pool_steps: false # SIGReg over all the steps of a window at once
+  horizon: 0 # chunks of the rollout loss, 0 for none
+
+rollout: # then the predictor alone, on longer rollouts of frozen latents
+  steps: 5_000
+  batch_size: 256
+  horizon: 5
+  lr: 1e-4
+
+reward_head: null # if set, also trained and used for planning instead of the goal image
+
+solver:
+  horizon: 9
+  pop_size: 128
+  n_elites: 16
+  n_iters: 3
+  eps: 0.05
+  restart: 0.7
+  n_keep: 0 # best plans carried over to the next iteration and step
+  blend: 0 # weight of the model's own prediction in every new latent
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .

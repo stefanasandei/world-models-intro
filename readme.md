@@ -4,46 +4,58 @@ Work in progress.
 
 ## How to run
 
-To switch environments: subclass `BaseEnv` like `src/data/envs/mountaincar.py` does, and set `Env` in `src/data/envs/__init__.py`.
+The settings are [hydra](https://hydra.cc) configs: shared ones in `configs/config.yaml`, and what differs per env in `configs/env/`. Add `env=lunarlander` to any command below, the default is `mountaincar`. Any setting can be changed the same way, e.g. `train.lr=1e-4`.
 
-1. generate the dataset (mountain car by default)
+1. Generate the dataset
 
 ```
-python3 -m src.data # will cache a dataset to ./cache (needs python 3.14+)
+python3 -m src.data # will cache a dataset to ./cache/datasets (needs python 3.14+)
 ```
 
-2. Train your world model
+2. Train the world model, and a reward head on its frozen latents if the config has one (LunarLander does)
 
 ```
 python3 ./src/main.py
 ```
 
-3. Evaluate it, prints the table below
+3. Evaluate it, or watch it play
 
 ```
 python3 ./src/eval.py
+python3 ./src/play.py
 ```
+
+To add an environment: subclass `BaseEnv` like `src/data/envs/mountaincar.py` does, add it to `ENVS` in `src/data/envs/__init__.py` and give it a config in `configs/env/`.
 
 ## Results
 
-| MountainCar-v0 | |
-|---|---|
-| planning success | 50/50 |
-| mean steps to the goal | 34.680 |
-| rollout error | 0.022 / 0.048 / 0.107 / 0.243 |
-| rollout error, copying the last frame | 0.441 / 0.812 / 0.851 / 1.243 |
-| position probe R^2 | 0.995 |
-| velocity probe R^2 | 0.582 |
-| rollout position error | 0.052 / 0.062 / 0.082 / 0.119 |
+Each env has one trained model, evaluated on 50 episodes it never saw.
 
-One trained model, 50/50 on a second evaluation seed too. Rollout metrics are after 1 / 2 / 5 / 10 predictions of 5 actions each. Rollout error is normalized by the latent variance, position error is in env units (the track is 1.8 long). An episode is at most 50 steps.
+| | MountainCar-v0 | LunarLander-v3 |
+|---|---|---|
+| solved | **50/50** | **24/50** |
+| planning towards | the goal image | predicted rewards |
+| mean steps of the solved episodes | 34.7 (max 50) | 118.5 (max 250) |
+| position probe R^2 | 0.995 | 0.959 (x), 0.972 (y) |
+| velocity probe R^2 | 0.582 | 0.693 (x), 0.842 (y) |
+| angle probe R^2 (sin) | - | 0.920 |
+| angular velocity probe R^2 | - | 0.468 |
+| rollout error, 1 / 2 / 5 predictions | 0.022 / 0.048 / 0.107 | 0.004 / 0.006 / 0.011 |
 
-`LunarLander` is implemented, but it's not solved yet.
+A step is one planned action, held for 4 env steps. Rollout error is normalized by the latent variance. A prediction covers 5 actions for MountainCar and 2 for LunarLander, and the probes differ a little between the envs, so compare within a column.
 
-Training uses pixels and random actions from random states, no rewards, success labels or simulator state. Main differences from LeWM:
+### Training
+
+The world model trains on pixels and random actions from random states. It sees no rewards, success labels or simulator state, and no episodes are picked by outcome. Main differences from LeWM:
 - an inverse dynamics loss, and SIGReg per layout (e.g. terrain) with a weight of 0.02
-- the predictor is also trained on its own rollouts, planning fails without it
-- the goal distance is whitened: a few latent directions hold most of the variance, and the plain distance fails (still exploring this aspect)
+- the predictor is also trained on its own rollouts
+- MountainCar: the goal distance is whitened, as a few latent directions hold most of the variance and the plain distance fails
+
+LunarLander also uses:
+- position embeddings that start as 2D sin-cos, pixels in [-1, 1] and the Muon optimizer. Together they made the horizontal position visible in the latents
+- only the 52 patches with the most variance, for speed. This suits plain backgrounds
+- a reward head on the frozen latents, the only part that sees rewards. Rare end rewards weigh more in its loss, by 1 / sqrt(frequency). Otherwise it learns that every end is a crash: without this it landed 0/24, with it 8/24 (an earlier version of the weighting)
+- CEM that keeps its best plans between iterations and steps, as in iCEM, and blends each new latent with the model's own prediction of it
 
 ## Papers
 

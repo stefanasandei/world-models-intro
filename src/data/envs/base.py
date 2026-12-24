@@ -11,13 +11,12 @@ def fit_probe(probe, X, y, split):
 
 class BaseEnv(gym.Wrapper):
     id: str
-    repeat = 1  # env steps per action: more motion and shorter horizons to plan over
-    chunk = 5  # actions per prediction of the world model
     noop = 0
-    n_samples = 10_000  # frames in the dataset
 
-    def __init__(self):
+    def __init__(self, repeat=1):
         super().__init__(gym.make(self.id, render_mode="rgb_array"))
+        # env steps per action: more motion and shorter horizons to plan over
+        self.repeat = repeat
 
     def step(self, action):
         total = 0.0

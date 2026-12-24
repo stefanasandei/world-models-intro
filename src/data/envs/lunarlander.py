@@ -11,9 +11,6 @@ from .base import BaseEnv, fit_probe
 
 class LunarLander(BaseEnv):
     id = "LunarLander-v3"
-    repeat = 4
-    n_samples = 1_000_000
-    chunk = 2
 
     def random_state(self, rng):
         env = self.unwrapped
@@ -21,7 +18,7 @@ class LunarLander(BaseEnv):
         x = rng.uniform(0.05, 0.95) * width
         terrain = np.array([env.sky_polys[0][0], *(poly[1] for poly in env.sky_polys)])
         ground = np.interp([x - 1, x, x + 1], *terrain.T).max()  # below the lander
-        y = rng.uniform(ground + 1, height)
+        y = rng.uniform(ground + 0.6, height)  # from standing on its legs
         self.place(
             position=(x, y),
             angle=rng.uniform(-0.8, 0.8),
@@ -61,7 +58,9 @@ class LunarLander(BaseEnv):
         Z = [z[1:] for z in latents]
         pairs = [np.hstack([z[1:], np.diff(z, axis=0)]) for z in latents]
         # x, y, vx, vy, angle, angular velocity, leg contacts
-        pos, vel, angle = [[y[:, i] for y in states] for i in ([0, 1], [2, 3], [4])]
+        pos, vel = [[y[:, i] for y in states] for i in ([0, 1], [2, 3])]
+        # the lander can spin past a full turn, which looks the same
+        angle = [np.stack([np.sin(y[:, 4]), np.cos(y[:, 4])], axis=1) for y in states]
 
         probe, pos_r2 = fit_probe(LinearRegression(), Z, pos, split)
         _, vel_r2 = fit_probe(LinearRegression(), pairs, vel, split)
@@ -72,6 +71,6 @@ class LunarLander(BaseEnv):
         return {
             "position probe R^2": pos_r2,
             "velocity probe R^2": vel_r2,
-            "angle probe R^2": angle_r2,
+            "angle probe R^2 (sin, cos)": angle_r2,
             "rollout position error": np.linalg.norm(pos_errors, axis=-1).mean(axis=0),
         }

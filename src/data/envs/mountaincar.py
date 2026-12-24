@@ -7,9 +7,7 @@ from .base import BaseEnv, fit_probe
 
 class MountainCar(BaseEnv):
     id = "MountainCar-v0"
-    repeat = 4
     noop = 1
-    n_samples = 100_000
 
     def random_state(self, rng):
         space = self.unwrapped.observation_space

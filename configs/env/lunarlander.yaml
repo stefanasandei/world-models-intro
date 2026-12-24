@@ -1,0 +1,45 @@
+# @package _global_
+name: lunarlander
+repeat: 4 # env steps per action
+chunk: 2
+
+data:
+  n_samples: 1_500_000
+  n_chunks: 20
+  tail: 4
+
+model:
+  pixel_range: [-1, 1]
+  n_patches: 52
+  sincos: true
+
+train:
+  epochs: 2
+  batch_size: 64
+  n_layouts: 8
+  num_workers: 4 # its batches are large, they go through shared memory
+  size: 11
+  lr: 5e-4
+  muon_lr: 1e-2
+  warmup: 200
+  grad_clip: 1
+  pool_steps: true
+  horizon: 6
+
+rollout:
+  steps: 1_200
+  batch_size: 1024
+  horizon: 9
+  lr: 6e-4
+
+reward_head:
+  steps: 1_800
+  batch_size: 2048
+  horizon: ${solver.horizon}
+  lr: 1e-3
+
+solver:
+  n_elites: 12
+  restart: 0.5
+  n_keep: 4
+  blend: 0.3

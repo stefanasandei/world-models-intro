@@ -1,4 +1,5 @@
 from functools import partial
+from itertools import islice
 
 import torch
 import torch.nn as nn
@@ -6,7 +7,7 @@ import torch.nn.functional as F
 from torchvision.models.vision_transformer import VisionTransformer
 
 from data import to_obs
-from loss import SIGReg
+from loss import SIGReg, masked_mean
 
 
 class ActionEmbedder(nn.Module):
@@ -112,11 +113,31 @@ def make_projector(dim=192, hidden_dim=2048):
     )
 
 
+def sincos_2d(size=16, dim=192):
+    """Position embeddings (size^2, dim) that tell the row and column of a patch."""
+    freqs = 1 / 100 ** (torch.arange(dim // 4) / (dim // 4))
+    x = torch.arange(size)[:, None] * freqs
+    x = torch.cat([x.sin(), x.cos()], dim=1)
+    rows, cols = x[:, None].expand(-1, size, -1), x[None].expand(size, -1, -1)
+    return torch.cat([rows, cols], dim=-1).flatten(0, 1)
+
+
 class LeWorldModel(nn.Module):
-    def __init__(self, action_dim=10, history_size=3, chunk=1):
+    def __init__(
+        self,
+        action_dim=10,
+        chunk=1,
+        history_size=3,
+        pixel_range=(0, 1),
+        n_patches=256,
+        sincos=False,
+    ):
         super().__init__()
         self.action_dim = action_dim
         self.chunk = chunk  # actions per prediction
+        self.history_size = history_size
+        self.pixel_range = pixel_range
+        self.n_patches = n_patches  # to encode, the most detailed ones
         self.encoder = VisionTransformer(
             image_size=224,
             patch_size=14,  # 224 / 14 -> 16x16 = 256 patches
@@ -129,6 +150,8 @@ class LeWorldModel(nn.Module):
             norm_layer=partial(nn.LayerNorm, eps=1e-6),
         )
         self.encoder.heads = nn.Identity()
+        if sincos:  # the default start is so faint that the patches drown it
+            self.encoder.encoder.pos_embedding.data[0, 1:] = sincos_2d()
         self.projector = make_projector()
 
         self.action_encoder = ActionEmbedder(action_dim=chunk * action_dim, emb_dim=192)
@@ -143,9 +166,22 @@ class LeWorldModel(nn.Module):
         self.register_buffer("whiten", torch.eye(192))
 
     def encode(self, x):
+        # x: (..., 3, H, W) in [0, 1]
         shape = x.shape[:-3]
-        cls = self.encoder(x.reshape(-1, *x.shape[-3:]))
-        return self.projector(cls).reshape(*shape, -1)
+        low, high = self.pixel_range
+        x = x.reshape(-1, *x.shape[-3:]) * (high - low) + low
+
+        vit = self.encoder
+        pos = vit.encoder.pos_embedding
+        tokens = vit._process_input(x) + pos[:, 1:]
+        if self.n_patches < tokens.size(1):  # blank patches carry nothing
+            p = vit.patch_size
+            detail = x.unfold(2, p, p).unfold(3, p, p).var((-2, -1)).sum(1).flatten(1)
+            keep = detail.topk(self.n_patches, dim=1).indices.sort(dim=1).values
+            tokens = tokens.take_along_dim(keep[..., None], dim=1)
+        cls = (vit.class_token + pos[:, :1]).expand(len(x), -1, -1)
+        tokens = vit.encoder.layers(torch.cat([cls, tokens], dim=1))
+        return self.projector(vit.encoder.ln(tokens)[:, 0]).reshape(*shape, -1)
 
     def predict(self, z, actions):
         pred = self.predictor(z, self.action_encoder(actions))
@@ -170,30 +206,55 @@ class LeWorldModel(nn.Module):
 
     def forward(self, obs, actions):
         # obs: (B, T + 1, 3, H, W), actions: (B, T, A)
-        # -> latents (B, T + 1, D) and predictions (B, T, D) of latents[:, 1:]
+        # -> latents (B, T + 1, D) and, for each of the N windows of H chunks in T,
+        # predictions (B, N, H, D) of the latents one chunk later
         embd = self.encode(obs)
-        return embd, self.predict(embd[:, :-1], actions)
+        z, a = self.windows(embd[:, :-1]), self.windows(actions)
+        return embd, self.predict(z.flatten(0, 1), a.flatten(0, 1)).view_as(z)
 
-    def inverse_loss(self, embd, actions):
+    def windows(self, x):
+        # (B, T, D) -> (B, N, H, D)
+        return x.unfold(1, self.history_size, 1).transpose(2, 3)
+
+    def inverse_loss(self, embd, actions, mask):
         """Keeps what the actions change in the latents, even if it's only a few pixels."""
         logits = self.inverse(torch.cat([embd[:, :-1], embd[:, 1:]], dim=-1))
         shape = (-1, self.action_dim)  # one-hot, `chunk` per prediction
-        return F.cross_entropy(logits.reshape(shape), actions.reshape(shape))
+        loss = F.cross_entropy(
+            logits.reshape(shape), actions.reshape(shape), reduction="none"
+        )
+        return masked_mean(loss.view(*mask.shape, -1).mean(dim=-1), mask)
 
-    def loss(self, obs, actions, lambd=0.1, n_layouts=1):
+    def rollout_loss(self, z, actions, mask, horizon):
+        # z: (B, T + 1, D), actions: (B, T, A), mask: (B, T + 1)
+        h = self.history_size
+        end = h + horizon
+        pred = self.rollout(z[:, :h], actions[:, : h - 1], actions[:, h - 1 : end - 1])
+        return masked_mean((pred - z[:, h:end]).square().mean(dim=-1), mask[:, h:end])
+
+    def loss(
+        self, obs, actions, mask, lambd=0.1, n_layouts=1, pool_steps=False, horizon=0
+    ):
+        """The total loss and its parts, `mask` (B, T + 1) tells which frames count."""
         with torch.autocast(obs.device.type, torch.bfloat16):
-            embd, embd_next = self(obs, actions)
-        embd, embd_next = embd.float(), embd_next.float()
+            embd, pred = self(obs, actions)
+        embd, pred = embd.float(), pred.float()
 
-        pred_loss = F.mse_loss(embd[:, 1:], embd_next)
+        errors = (self.windows(embd[:, 1:]) - pred).square().mean(dim=-1)
+        pred_loss = masked_mean(errors, mask[:, 1:].unfold(1, self.history_size, 1))
         # per layout, so telling layouts apart doesn't help to look Gaussian
-        reg_loss = SIGReg(embd.unflatten(0, (n_layouts, -1)).transpose(1, 2))
-        inverse_loss = self.inverse_loss(embd, actions)
+        z, m = [x.unflatten(0, (n_layouts, -1)).transpose(1, 2) for x in (embd, mask)]
+        reg_loss = SIGReg(z.flatten(1, 2), m.flatten(1)) if pool_steps else SIGReg(z, m)
+        inverse_loss = self.inverse_loss(embd, actions, mask[:, 1:])
         loss = pred_loss + lambd * reg_loss + inverse_loss
-        return loss, pred_loss, reg_loss, inverse_loss
+        parts = {"pred": pred_loss, "reg": reg_loss, "inverse": inverse_loss}
+        if horizon:
+            parts["rollout"] = self.rollout_loss(embd, actions, mask, horizon)
+            loss = loss + parts["rollout"]
+        return loss, parts
 
     @torch.no_grad()
-    def recalibrate(self, loader):
+    def recalibrate(self, loader, n_batches=500):
         """Recompute batch norm running stats with dropout off, so eval mode
         matches the batch statistics the model was trained with."""
         device = next(self.parameters()).device
@@ -202,10 +263,10 @@ class LeWorldModel(nn.Module):
         self.eval()
         for bn in bns:
             bn.reset_running_stats()
-            bn.momentum = None  # cumulative average over the whole loader
+            bn.momentum = None  # cumulative average over all the batches
             bn.train()
 
-        for batch in loader:
+        for batch in islice(loader, n_batches):
             self(to_obs(batch["obs"].to(device)), batch["actions"].to(device))
 
         for bn in bns:
@@ -214,7 +275,7 @@ class LeWorldModel(nn.Module):
 
 
 if __name__ == "__main__":
-    model = LeWorldModel(history_size=5, action_dim=10)
+    model = LeWorldModel(action_dim=10, history_size=5)
     model.eval()
 
     obs = torch.randn(1, 5, 3, 224, 224)  # 5 frames
@@ -224,4 +285,4 @@ if __name__ == "__main__":
     act = torch.eye(10)[torch.randint(10, (1, 5))]
     print([x.shape for x in model(obs, act)])
 
-    print(model.loss(obs, act))
+    print(model.loss(obs, act, torch.ones(1, 6)))
