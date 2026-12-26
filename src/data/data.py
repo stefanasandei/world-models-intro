@@ -64,7 +64,9 @@ def record_episode(env, layout, rng, n_actions, tail=None):
 
 def record_layout(make_env, layout, n_actions, tail, n_starts=8):
     """Episodes in the same scenery (e.g. terrain), which `layout` seeds."""
-    env, rng = make_env(), np.random.default_rng(layout)
+    # its own stream: gymnasium seeds the terrain with `layout` too, and the starts would
+    # follow the terrain
+    env, rng = make_env(), np.random.default_rng([layout, 1])
     return [record_episode(env, layout, rng, n_actions, tail) for _ in range(n_starts)]
 
 

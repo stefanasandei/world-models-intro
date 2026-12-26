@@ -19,6 +19,9 @@ class MountainCar(BaseEnv):
         self.unwrapped.state = np.array([self.unwrapped.goal_position, 0.0])
         return self.render()
 
+    def probe_targets(self, layout, states):
+        return {"x": states[:, 0], "vx": states[:, 1]}
+
     def metrics(self, latents, states, split, rollouts, rollout_states):
         # position is linear in the latent. Velocity needs the latent change too, as a
         # single frame doesn't show it, and k-NN, as the direction of that change

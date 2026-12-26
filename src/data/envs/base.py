@@ -38,6 +38,11 @@ class BaseEnv(gym.Wrapper):
     def solved(self, terminated, episode_return):
         return terminated
 
+    def probe_targets(self, layout, states):
+        """What the probes read from the latents, for `states` (N, S) in one layout: arrays
+        (N,) by name. Names like "terrain/3" are averaged."""
+        return {str(i): states[:, i] for i in range(states.shape[1])}
+
     def metrics(self, latents, states, split, rollouts, rollout_states):
         """Extra rows for the eval table, probes train on the first `split` episodes."""
         return {}

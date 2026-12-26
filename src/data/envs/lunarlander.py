@@ -54,6 +54,28 @@ class LunarLander(BaseEnv):
     def solved(self, terminated, episode_return):
         return terminated and episode_return >= 200  # crashing terminates too
 
+    def probe_targets(self, layout, states):
+        self.reset(seed=int(layout))
+        env = self.unwrapped
+        width, height = VIEWPORT_W / SCALE / 2, VIEWPORT_H / SCALE / 2  # state units
+        xs, ys = np.array([env.sky_polys[0][0], *(p[1] for p in env.sky_polys)]).T
+        terrain = (ys - env.helipad_y) / height
+        x, y, vx, vy, angle, spin = states[:, :6].T
+        ground = np.interp((x + 1) * width, xs, terrain)
+        outside = [i for i in range(len(xs)) if abs(i - len(xs) // 2) > 1]
+        return {
+            "x": x,
+            "y": y,
+            "vx": vx,
+            "vy": vy,
+            "angle": np.sin(angle),
+            "spin": spin,
+            "ground below": ground,
+            "height above ground": y - ground,
+            # the pad always looks the same
+            **{f"terrain/{i}": np.full(len(x), terrain[i]) for i in outside},
+        }
+
     def metrics(self, latents, states, split, rollouts, rollout_states):
         Z = [z[1:] for z in latents]
         pairs = [np.hstack([z[1:], np.diff(z, axis=0)]) for z in latents]

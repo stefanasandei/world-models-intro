@@ -122,6 +122,41 @@ def sincos_2d(size=16, dim=192):
     return torch.cat([rows, cols], dim=-1).flatten(0, 1)
 
 
+def make_vit(n_layers=12, sincos=False):
+    vit = VisionTransformer(
+        image_size=224,
+        patch_size=14,  # 224 / 14 -> 16x16 = 256 patches
+        num_layers=n_layers,
+        num_heads=3,
+        hidden_dim=192,  # 192 % 3 == 0 -> head_dim = 64
+        mlp_dim=768,  # convention: 4 * hidden_dim
+        dropout=0.0,
+        attention_dropout=0.0,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+    )
+    vit.heads = nn.Identity()
+    if sincos:  # the default start is so faint that the patches drown it
+        vit.encoder.pos_embedding.data[0, 1:] = sincos_2d()
+    return vit
+
+
+def embed(vit, projector, x, n_patches=256):
+    """Latents (..., D) of images (..., 3, H, W), from their `n_patches` most detailed
+    patches."""
+    shape = x.shape[:-3]
+    x = x.reshape(-1, *x.shape[-3:])
+    pos = vit.encoder.pos_embedding
+    tokens = vit._process_input(x) + pos[:, 1:]
+    if n_patches < tokens.size(1):  # blank patches carry nothing
+        p = vit.patch_size
+        detail = x.unfold(2, p, p).unfold(3, p, p).var((-2, -1)).sum(1).flatten(1)
+        keep = detail.topk(n_patches, dim=1).indices.sort(dim=1).values
+        tokens = tokens.take_along_dim(keep[..., None], dim=1)
+    cls = (vit.class_token + pos[:, :1]).expand(len(x), -1, -1)
+    tokens = vit.encoder.layers(torch.cat([cls, tokens], dim=1))
+    return projector(vit.encoder.ln(tokens)[:, 0]).reshape(*shape, -1)
+
+
 class LeWorldModel(nn.Module):
     def __init__(
         self,
@@ -138,20 +173,7 @@ class LeWorldModel(nn.Module):
         self.history_size = history_size
         self.pixel_range = pixel_range
         self.n_patches = n_patches  # to encode, the most detailed ones
-        self.encoder = VisionTransformer(
-            image_size=224,
-            patch_size=14,  # 224 / 14 -> 16x16 = 256 patches
-            num_layers=12,
-            num_heads=3,
-            hidden_dim=192,  # 192 % 3 == 0 -> head_dim = 64
-            mlp_dim=768,  # convention: 4 * hidden_dim
-            dropout=0.0,
-            attention_dropout=0.0,
-            norm_layer=partial(nn.LayerNorm, eps=1e-6),
-        )
-        self.encoder.heads = nn.Identity()
-        if sincos:  # the default start is so faint that the patches drown it
-            self.encoder.encoder.pos_embedding.data[0, 1:] = sincos_2d()
+        self.encoder = make_vit(sincos=sincos)
         self.projector = make_projector()
 
         self.action_encoder = ActionEmbedder(action_dim=chunk * action_dim, emb_dim=192)
@@ -167,21 +189,9 @@ class LeWorldModel(nn.Module):
 
     def encode(self, x):
         # x: (..., 3, H, W) in [0, 1]
-        shape = x.shape[:-3]
         low, high = self.pixel_range
-        x = x.reshape(-1, *x.shape[-3:]) * (high - low) + low
-
-        vit = self.encoder
-        pos = vit.encoder.pos_embedding
-        tokens = vit._process_input(x) + pos[:, 1:]
-        if self.n_patches < tokens.size(1):  # blank patches carry nothing
-            p = vit.patch_size
-            detail = x.unfold(2, p, p).unfold(3, p, p).var((-2, -1)).sum(1).flatten(1)
-            keep = detail.topk(self.n_patches, dim=1).indices.sort(dim=1).values
-            tokens = tokens.take_along_dim(keep[..., None], dim=1)
-        cls = (vit.class_token + pos[:, :1]).expand(len(x), -1, -1)
-        tokens = vit.encoder.layers(torch.cat([cls, tokens], dim=1))
-        return self.projector(vit.encoder.ln(tokens)[:, 0]).reshape(*shape, -1)
+        x = x * (high - low) + low
+        return embed(self.encoder, self.projector, x, self.n_patches)
 
     def predict(self, z, actions):
         pred = self.predictor(z, self.action_encoder(actions))
@@ -233,21 +243,43 @@ class LeWorldModel(nn.Module):
         return masked_mean((pred - z[:, h:end]).square().mean(dim=-1), mask[:, h:end])
 
     def loss(
-        self, obs, actions, mask, lambd=0.1, n_layouts=1, pool_steps=False, horizon=0
+        self,
+        obs,
+        actions,
+        mask,
+        lambd=0.1,
+        n_layouts=1,
+        pool_steps=False,
+        horizon=0,
+        scene_dims=0,
+        scene_lambd=0.1,
+        motion=None,
     ):
-        """The total loss and its parts, `mask` (B, T + 1) tells which frames count."""
+        """The total loss and its parts, `mask` (B, T + 1) tells which frames count.
+
+        SIGReg per layout makes every layout look the same, so those dimensions can't tell
+        them apart, and hold what moves. The last `scene_dims` get SIGReg over the whole
+        batch instead, as in LeWM, so they can hold the layout itself. `motion` is a function
+        of the frames, latents and mask that returns weighted losses, see motion.py."""
         with torch.autocast(obs.device.type, torch.bfloat16):
             embd, pred = self(obs, actions)
         embd, pred = embd.float(), pred.float()
 
         errors = (self.windows(embd[:, 1:]) - pred).square().mean(dim=-1)
         pred_loss = masked_mean(errors, mask[:, 1:].unfold(1, self.history_size, 1))
-        # per layout, so telling layouts apart doesn't help to look Gaussian
         z, m = [x.unflatten(0, (n_layouts, -1)).transpose(1, 2) for x in (embd, mask)]
+        z = z[..., : z.size(-1) - scene_dims]
         reg_loss = SIGReg(z.flatten(1, 2), m.flatten(1)) if pool_steps else SIGReg(z, m)
         inverse_loss = self.inverse_loss(embd, actions, mask[:, 1:])
         loss = pred_loss + lambd * reg_loss + inverse_loss
         parts = {"pred": pred_loss, "reg": reg_loss, "inverse": inverse_loss}
+        if scene_dims:
+            scene = embd[..., -scene_dims:].transpose(0, 1)
+            parts["scene_reg"] = SIGReg(scene, mask.T)
+            loss = loss + scene_lambd * parts["scene_reg"]
+        if motion:
+            parts.update(motion(obs, embd, mask))
+            loss = loss + parts["motion"] + parts["motion_reg"]
         if horizon:
             parts["rollout"] = self.rollout_loss(embd, actions, mask, horizon)
             loss = loss + parts["rollout"]

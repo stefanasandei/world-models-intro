@@ -14,16 +14,22 @@ model:
   sincos: true
 
 train:
-  epochs: 2
+  epochs: 3
   batch_size: 64
-  n_layouts: 8
+  n_layouts: 16
   num_workers: 4 # its batches are large, they go through shared memory
   size: 11
   lr: 5e-4
   muon_lr: 1e-2
   warmup: 200
   grad_clip: 1
+  scene_dims: 64
   pool_steps: true
+  motion:
+    weight: 0.5
+    lambd: 0.1 # SIGReg of the motion latents
+    n_layers: 4
+  probes_per_epoch: 4
   horizon: 6
 
 rollout:

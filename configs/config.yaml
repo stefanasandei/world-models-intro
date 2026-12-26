@@ -37,8 +37,12 @@ train:
   muon_lr: null # Muon for the transformer weights, null for AdamW
   warmup: 0 # steps
   grad_clip: .inf
-  lambd: 0.02 # SIGReg
+  lambd: 0.02 # SIGReg per layout
+  scene_dims: 0 # latent dimensions with SIGReg over the whole batch, to hold the layout
+  scene_lambd: 0.1
   pool_steps: false # SIGReg over all the steps of a window at once
+  motion: null # see src/motion.py, keeps what moves
+  probes_per_epoch: 1 # R^2 of the simulator state, only to measure
   horizon: 0 # chunks of the rollout loss, 0 for none
 
 rollout: # then the predictor alone, on longer rollouts of frozen latents

@@ -1,8 +1,10 @@
+from itertools import islice
 from pathlib import Path
 
 import hydra
 import numpy as np
 import torch
+import torch.nn as nn
 from omegaconf import OmegaConf
 from torch.nn.utils import clip_grad_norm_
 from torch.nn.utils.rnn import pad_sequence
@@ -13,6 +15,7 @@ from tqdm import tqdm
 import wandb
 from cost import encode_episodes, whitening
 from data import (
+    ENVS,
     GymnasiumDataset,
     LayoutBatchSampler,
     count_windows,
@@ -21,6 +24,8 @@ from data import (
 )
 from loss import cosine
 from model import LeWorldModel
+from motion import MotionLoss
+from probes import Probes
 from reward import train_reward_head
 
 
@@ -41,16 +46,43 @@ def make_optimizers(model, lr, muon_lr=None):
     ]
 
 
-def train(model, loader, cfg, run):
+def measure(model, probes, batches, run, step):
+    """Probe R^2 on unseen layouts. The mean leaves out what the others already tell."""
+    model.recalibrate(batches)
+    r2 = probes(model)
+    model.train()
+    main = [v for k, v in r2.items() if k not in ("ground below", "height above ground")]
+    r2["mean"] = float(np.mean(np.clip(main, 0, None)))
+    run.log({f"probes/{k}": v for k, v in r2.items()})
+    print(f"step {step}: " + "  ".join(f"{k} {v:.2f}" for k, v in r2.items()), flush=True)
+
+
+def train(model, loader, cfg, run, motion=None, probes=None, checkpoint=None):
     model.encoder.encoder.layers.compile()
     model.predictor.compile()
+    modules, weighted = model, None
+    if motion:
+        motion.encoder.encoder.layers.compile()
+        modules = nn.ModuleList([model, motion])
 
-    optimizers = make_optimizers(model, cfg.lr, cfg.muon_lr)
+        def weighted(*args):
+            error, reg = motion(*args)
+            return {
+                "motion": cfg.motion.weight * error,
+                "motion_reg": cfg.motion.lambd * reg,
+            }
+
+    optimizers = make_optimizers(modules, cfg.lr, cfg.muon_lr)
     steps = cfg.epochs * len(loader)
     schedulers = [cosine(x, steps, cfg.warmup) for x in optimizers]
     device = next(model.parameters()).device
+    every = max(1, len(loader) // cfg.probes_per_epoch)
 
-    model.train()
+    # kept, as another pass over the loader would restart its workers mid-epoch
+    batches = list(islice(loader, 10)) if probes else None
+
+    step = 0
+    modules.train()
     print(f"Training for {cfg.epochs} epochs")
     for epoch in range(cfg.epochs):
         avg_loss = 0.0
@@ -65,11 +97,14 @@ def train(model, loader, cfg, run):
                 cfg.n_layouts,
                 cfg.pool_steps,
                 cfg.horizon,
+                cfg.scene_dims,
+                cfg.scene_lambd,
+                weighted,
             )
 
-            model.zero_grad()
+            modules.zero_grad()
             loss.backward()
-            clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            clip_grad_norm_(modules.parameters(), cfg.grad_clip)
             for x in (*optimizers, *schedulers):
                 x.step()
 
@@ -83,6 +118,13 @@ def train(model, loader, cfg, run):
                 }
             )
 
+            step += 1
+            last = step == steps
+            if probes and (last or (step % every == 0 and steps - step >= every // 2)):
+                measure(model, probes, batches, run, step)
+
+        if checkpoint:  # the run can be stopped, or continue from the best epoch
+            torch.save(model.state_dict(), f"{checkpoint}.epoch{epoch}")
         avg_loss = avg_loss / len(loader)
         print(f"epoch {epoch}: avg_loss={avg_loss:.2f}")
 
@@ -142,7 +184,14 @@ def main(cfg):
 
     # 2. world model: pixels and actions only
     model = LeWorldModel(dataset.action_dim, cfg.chunk, **cfg.model).to(device)
-    train(model, loader, cfg.train, run)
+    motion = None
+    if cfg.train.motion:
+        motion = MotionLoss(cfg.train.motion.n_layers, cfg.model.n_patches).to(device)
+    Path(paths.checkpoint).parent.mkdir(parents=True, exist_ok=True)
+    env = ENVS[cfg.name](cfg.repeat)
+    probes = Probes(env, dataset.episodes, cfg)
+    train(model, loader, cfg.train, run, motion, probes, paths.checkpoint)
+    del motion
 
     latents = encode_episodes(model, dataset.episodes)
     all_latents = torch.cat(latents)
